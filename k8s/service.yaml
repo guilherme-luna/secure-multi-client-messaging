@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: mensageria-server
+  namespace: mensageria
+spec:
+  type: ClusterIP
+  selector:
+    app: mensageria-server
+  ports:
+    - name: chat
+      port: 9000
+      targetPort: chat

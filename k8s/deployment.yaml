@@ -1,0 +1,83 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mensageria-server
+  namespace: mensageria
+  labels:
+    app: mensageria-server
+spec:
+  # Uma réplica só: cada cliente conhece apenas os pares do mesmo processo,
+  # então duas réplicas dividiriam a sala em duas.
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mensageria-server
+  template:
+    metadata:
+      labels:
+        app: mensageria-server
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      containers:
+        - name: server
+          # Imagem local, carregada no cluster com `kind load docker-image`
+          image: mensageria:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: chat
+              containerPort: 9000
+          env:
+            - name: SERVER_BIND_HOST
+              value: "0.0.0.0"
+            - name: SERVER_PORT
+              value: "9000"
+            - name: SERVER_KEY_PATH
+              value: /app/certs/server.key
+            - name: SERVER_CERT_PATH
+              value: /app/certs/public/server.crt
+            - name: LOG_LEVEL
+              value: INFO
+            - name: TZ
+              value: America/Fortaleza
+          # Pronto quando a porta aceita conexão TCP
+          readinessProbe:
+            tcpSocket:
+              port: chat
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: chat
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: certs
+              mountPath: /app/certs
+              readOnly: true
+      volumes:
+        # Chave e certificado vêm de um Secret criado à mão (ver docs/k8s-lab.md);
+        # nunca entram na imagem nem no repositório.
+        - name: certs
+          secret:
+            secretName: server-certs
+            # 0440 + fsGroup 1000: arquivo do root, legível pelo grupo do app
+            defaultMode: 0440
+            items:
+              - key: server.key
+                path: server.key
+              - key: server.crt
+                path: public/server.crt

@@ -30,6 +30,7 @@ Chat multi-cliente com **criptografia ponta-a-ponta (E2E)** em Python. O servido
   - [Demonstração de ataques (proxy MITM)](#demonstração-de-ataques-proxy-mitm)
   - [Em máquinas diferentes (mesma rede)](#em-máquinas-diferentes-mesma-rede)
   - [Com Docker](#com-docker)
+  - [No Kubernetes (lab em andamento)](#no-kubernetes-lab-em-andamento)
 - [Testes](#-testes)
 - [Parâmetros](#-parâmetros)
 - [Política de logs](#-política-de-logs)
@@ -369,6 +370,19 @@ Gere o certificado antes (passo 1). Ele entra por volume, nunca na imagem. As va
 docker compose up --build server                # servidor na porta do .env (padrão 9000)
 docker compose run --rm client --name alice     # cliente, em outro terminal
 ```
+
+### No Kubernetes (lab em andamento)
+
+Estou levando o servidor para Kubernetes para estudar containers, orquestração e CI/CD em cima de um projeto que já conheço. A primeira parte já está aqui: manifests em [`k8s/`](k8s/) (namespace, deployment e service) e o passo a passo em [`docs/k8s-lab.md`](docs/k8s-lab.md), que sobe o servidor num cluster local com kind e conecta os clientes por `kubectl port-forward`.
+
+O que pretendo com o lab:
+
+- rodar o servidor no cluster sem root, com a chave privada num Secret em vez de bind mount;
+- quebrar o deploy de propósito (CrashLoopBackOff, Pending, OOMKilled, Secret faltando) e escrever um runbook curto para cada falha;
+- um job no GitHub Actions que gera a imagem, sobe um cluster kind e confere se o servidor fica disponível;
+- um chart Helm simples.
+
+É laboratório de estudo: cluster local e uma réplica só, porque o servidor guarda as conexões em memória. Não é um deploy de produção.
 
 ---
 
