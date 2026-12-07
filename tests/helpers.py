@@ -40,14 +40,18 @@ def make_config(max_clients: int = 64, handshake_timeout: int = 10) -> ServerCon
     return ServerConfig(
         bind_host="127.0.0.1", port=0, max_clients=max_clients, handshake_timeout=handshake_timeout,
         key_path=Path("unused.key"), cert_path=Path("unused.crt"), log_level="INFO",
+        tls_cert_path=Path("unused.pem"), tls_key_path=Path("unused.pem"),
     )
 
 
 @contextlib.asynccontextmanager
-async def running_server(identity, **config):
-    """Sobe o RelayServer numa porta livre e entrega (relay, porta)."""
+async def running_server(identity, ssl_context=None, **config):
+    """Sobe o RelayServer numa porta livre e entrega (relay, porta).
+
+    Sem ssl_context o transporte é TCP puro: os testes do protocolo do TP3 não dependem do TLS.
+    """
     relay = RelayServer(make_config(**config), *identity)
-    server = await asyncio.start_server(relay.handle_connection, "127.0.0.1", 0)
+    server = await asyncio.start_server(relay.handle_connection, "127.0.0.1", 0, ssl=ssl_context)
     try:
         yield relay, server.sockets[0].getsockname()[1]
     finally:

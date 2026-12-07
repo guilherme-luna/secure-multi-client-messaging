@@ -13,6 +13,7 @@ import asyncio
 import builtins
 import logging
 import os
+import ssl
 import sys
 import threading
 import uuid
@@ -24,7 +25,7 @@ from typing import Optional
 
 from cryptography import x509
 
-from common import crypto
+from common import crypto, tls
 from common.config import ClientConfig, ConfigError, load_client_config
 from common.framing import Frame, FrameError, encode_frame, read_frame
 from common.log import fingerprint, force_utf8_output, setup_logging
@@ -320,11 +321,27 @@ async def run(config: ClientConfig, name: str, client_id: uuid.UUID) -> None:
     client = ChatClient(pinned, name, client_id.bytes)
 
     try:
-        reader, writer = await asyncio.open_connection(config.host, config.port)
-    except OSError as e:
+        ssl_context = tls.client_context(config.tls_ca_file)
+    except (OSError, ssl.SSLError) as e:
+        raise SystemExit(f"erro ao carregar TLS_CA_FILE: {e}") from None
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(
+                config.host, config.port, ssl=ssl_context, server_hostname=config.server_hostname
+            ),
+            config.handshake_timeout,
+        )
+    except ssl.SSLCertVerificationError as e:
+        raise SystemExit(
+            f"certificado TLS do servidor rejeitado ({config.server_hostname}): {e.verify_message}"
+        ) from None
+    except (OSError, asyncio.TimeoutError) as e:
         raise SystemExit(f"não foi possível conectar em {config.host}:{config.port}: {e}") from None
 
-    log.info("%s (%s) conectado a %s:%d", name, client_id, config.host, config.port)
+    log.info(
+        "%s (%s) conectado a %s:%d via %s, certificado de %s verificado",
+        name, client_id, config.host, config.port, tls.describe(writer), config.server_hostname,
+    )
     try:
         try:
             await client.handshake(reader, writer, timeout=config.handshake_timeout)

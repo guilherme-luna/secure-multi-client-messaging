@@ -8,6 +8,7 @@ encaminha os frames E2E sem conseguir decifrá-los.
 import argparse
 import asyncio
 import logging
+import ssl
 import uuid
 from dataclasses import dataclass, replace
 from typing import Optional
@@ -15,7 +16,7 @@ from typing import Optional
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from common import crypto
+from common import crypto, tls
 from common.config import ConfigError, ServerConfig, load_server_config
 from common.framing import FrameError, encode_error, encode_frame, read_frame
 from common.log import fingerprint, force_utf8_output, setup_logging
@@ -89,7 +90,7 @@ class RelayServer:
             return
 
         self.connections.add(writer)
-        log.info("conexão de %s (%d ativas)", peer, len(self.connections))
+        log.info("conexão de %s via %s (%d ativas)", peer, tls.describe(writer), len(self.connections))
         session: Optional[Session] = None
         try:
             session = await self._handshake(reader, writer, peer)
@@ -217,17 +218,21 @@ class RelayServer:
         if self._send_bounded(recipient, encode_frame(MsgType.E2E, body)):
             log.debug("relay %s -> %s, %d bytes", sender.label, recipient.label, len(body))
 
-    async def serve(self) -> None:
+    async def serve(self, ssl_context: ssl.SSLContext) -> None:
         host, port = self.config.bind_host, self.config.port
         try:
-            server = await asyncio.start_server(self.handle_connection, host, port)
+            # Handshake TLS falho (versão < 1.3, etc.) nem chega em handle_connection
+            server = await asyncio.start_server(
+                self.handle_connection, host, port,
+                ssl=ssl_context, ssl_handshake_timeout=self.config.handshake_timeout,
+            )
         except OSError as e:
             raise SystemExit(
                 f"não foi possível escutar em {host}:{port} ({e.strerror or e}). "
                 "A porta pode estar em uso ou o endereço não pertence a esta máquina; "
                 "ajuste SERVER_PORT / SERVER_BIND_HOST."
             ) from None
-        log.info("escutando em %s:%d", host, port)
+        log.info("escutando em %s:%d (TLS 1.3)", host, port)
         async with server:
             await server.serve_forever()
 
@@ -256,8 +261,18 @@ def main() -> None:
         raise SystemExit(f"erro no certificado do servidor: {e}") from None
     log.info("certificado carregado, chave %s", fingerprint(relay.pk_server))
 
+    if not config.tls_cert_path.is_file() or not config.tls_key_path.is_file():
+        raise SystemExit(
+            f"certificado TLS não encontrado ({config.tls_cert_path}, {config.tls_key_path}); "
+            "gere com o Let's Encrypt (ver README) ou ajuste TLS_CERT_PATH / TLS_KEY_PATH"
+        )
     try:
-        asyncio.run(relay.serve())
+        ssl_context = tls.server_context(config.tls_cert_path, config.tls_key_path)
+    except (OSError, ssl.SSLError) as e:
+        raise SystemExit(f"erro no certificado TLS: {e}") from None
+
+    try:
+        asyncio.run(relay.serve(ssl_context))
     except KeyboardInterrupt:
         log.info("servidor encerrado")
 
