@@ -147,7 +147,7 @@ async def test_client_uses_handshake_deadline(identity):
 async def test_run_passes_configured_timeout(identity, monkeypatch):
     from client import client as cli
 
-    writer = Mock(wait_closed=AsyncMock())
+    writer = Mock(wait_closed=AsyncMock(), get_extra_info=Mock(return_value=None))
     reader = Mock()
     handshake = AsyncMock(side_effect=HandshakeError("teste de timeout"))
     monkeypatch.setattr(cli.crypto, "load_certificate", Mock(return_value=identity[1]))

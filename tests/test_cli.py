@@ -153,7 +153,7 @@ async def test_receives_while_waiting_for_keyboard(identity, monkeypatch, capsys
 
 @pytest.mark.parametrize("ending", ["quit", "eof", "server", "frame_error", "connection_error", "cancel"])
 async def test_run_closes_and_cancels_other_task(ending, identity, monkeypatch):
-    writer = Mock(wait_closed=AsyncMock())
+    writer = Mock(wait_closed=AsyncMock(), get_extra_info=Mock(return_value=None))
     monkeypatch.setattr(cli.crypto, "load_certificate", Mock(return_value=identity[1]))
     monkeypatch.setattr(cli.ChatClient, "handshake", AsyncMock())
     monkeypatch.setattr(cli.asyncio, "open_connection", AsyncMock(return_value=(Mock(), writer)))

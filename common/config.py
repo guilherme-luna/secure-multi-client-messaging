@@ -7,6 +7,7 @@ Variáveis definidas mas vazias (ex.: SERVER_PORT=) usam o valor padrão.
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 from dotenv import load_dotenv
 
@@ -60,6 +61,9 @@ class ServerConfig:
     key_path: Path
     cert_path: Path
     log_level: str
+    # Certificado TLS (Let's Encrypt), separado da chave RSA que assina o handshake do TP3
+    tls_cert_path: Path
+    tls_key_path: Path
 
 
 @dataclass(frozen=True)
@@ -69,6 +73,14 @@ class ClientConfig:
     pinned_cert_path: Path
     log_level: str
     handshake_timeout: int = 10
+    # Nome verificado no certificado TLS; vazio = o próprio host
+    tls_server_name: str = ""
+    # AC extra para confiar (testes/dev); None = repositório do sistema
+    tls_ca_file: Optional[Path] = None
+
+    @property
+    def server_hostname(self) -> str:
+        return self.tls_server_name or self.host
 
 
 def load_server_config() -> ServerConfig:
@@ -81,6 +93,8 @@ def load_server_config() -> ServerConfig:
         key_path=_get_path("SERVER_KEY_PATH", "certs/server.key"),
         cert_path=_get_path("SERVER_CERT_PATH", "certs/public/server.crt"),
         log_level=_get_log_level(),
+        tls_cert_path=_get_path("TLS_CERT_PATH", "certs/tls/fullchain.pem"),
+        tls_key_path=_get_path("TLS_KEY_PATH", "certs/tls/privkey.pem"),
     )
 
 
@@ -92,4 +106,6 @@ def load_client_config() -> ClientConfig:
         pinned_cert_path=_get_path("PINNED_CERT_PATH", "certs/public/server.crt"),
         log_level=_get_log_level(),
         handshake_timeout=_get_int("HANDSHAKE_TIMEOUT", 10, 1, 300),
+        tls_server_name=_get_str("TLS_SERVER_NAME", ""),
+        tls_ca_file=_get_path("TLS_CA_FILE", "") if _get_str("TLS_CA_FILE", "") else None,
     )

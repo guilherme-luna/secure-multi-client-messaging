@@ -5,6 +5,7 @@ from common.config import ROOT_DIR, ConfigError, load_client_config, load_server
 ENV_VARS = (
     "SERVER_BIND_HOST", "SERVER_HOST", "SERVER_PORT", "MAX_CLIENTS", "HANDSHAKE_TIMEOUT",
     "SERVER_KEY_PATH", "SERVER_CERT_PATH", "PINNED_CERT_PATH", "LOG_LEVEL",
+    "TLS_CERT_PATH", "TLS_KEY_PATH", "TLS_SERVER_NAME", "TLS_CA_FILE",
 )
 
 
