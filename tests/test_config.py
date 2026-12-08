@@ -6,6 +6,7 @@ ENV_VARS = (
     "SERVER_BIND_HOST", "SERVER_HOST", "SERVER_PORT", "MAX_CLIENTS", "HANDSHAKE_TIMEOUT",
     "SERVER_KEY_PATH", "SERVER_CERT_PATH", "PINNED_CERT_PATH", "LOG_LEVEL",
     "TLS_CERT_PATH", "TLS_KEY_PATH", "TLS_SERVER_NAME", "TLS_CA_FILE",
+    "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET",
 )
 
 
@@ -31,6 +32,15 @@ def test_env_overrides(monkeypatch):
     config = load_client_config()
     assert config.port == 9100
     assert config.log_level == "DEBUG"
+
+
+def test_google_credentials_are_available_only_where_needed(monkeypatch):
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "desktop-client-id")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "desktop-client-secret")
+    assert load_client_config().google_client_id == "desktop-client-id"
+    assert load_client_config().google_client_secret == "desktop-client-secret"
+    assert load_server_config().google_client_id == "desktop-client-id"
+    assert not hasattr(load_server_config(), "google_client_secret")
 
 
 def test_bind_host_and_client_host_are_independent(monkeypatch):

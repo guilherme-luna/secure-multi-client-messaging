@@ -25,11 +25,12 @@ from typing import Optional
 
 from cryptography import x509
 
+from client import oauth
 from common import crypto, tls
 from common.config import ClientConfig, ConfigError, load_client_config
 from common.framing import Frame, FrameError, encode_frame, read_frame
 from common.log import fingerprint, force_utf8_output, setup_logging
-from common.messages import Hello, HelloResp, MessageError, PeerJoin, PeerLeave, Role
+from common.messages import Auth, AuthOk, Hello, HelloResp, MessageError, PeerJoin, PeerLeave, Role
 from common.protocol import MAX_NAME_LEN, MAX_PLAINTEXT_LEN, E2EFrame, E2EFrameError, ErrorCode, MsgType, is_valid_name
 
 log = logging.getLogger("client")
@@ -92,6 +93,7 @@ class ChatClient:
         self._sk, self.pk = crypto.generate_x25519_keypair()
         self.session_salt: Optional[bytes] = None
         self.server_key = None
+        self.auth: Optional[dict[str, str]] = None
         self.peers: dict[bytes, Peer] = {}
         self._last_control_seq = 0
 
@@ -125,6 +127,46 @@ class ChatClient:
         crypto.verify_pss(key, resp.signature, material)
         self.server_key = key
         self.session_salt = resp.salt
+
+    async def authenticate(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        id_token: str,
+        nonce: str,
+        *,
+        timeout: float = 10,
+    ) -> None:
+        """Envia AUTH e guarda apenas a identidade devolvida pelo servidor."""
+        try:
+            writer.write(encode_frame(MsgType.AUTH, Auth(nonce, id_token).encode()))
+            await writer.drain()
+            frame = await asyncio.wait_for(read_frame(reader), timeout)
+        except asyncio.TimeoutError:
+            raise HandshakeError("o servidor não respondeu à autenticação Google") from None
+        except FrameError as exc:
+            raise HandshakeError(f"resposta inválida à autenticação: {exc}") from None
+        except MessageError as exc:
+            raise HandshakeError(f"não foi possível preparar AUTH: {exc}") from None
+
+        if frame is None:
+            raise HandshakeError("o servidor encerrou a conexão durante a autenticação")
+        if frame.msg_type == MsgType.ERROR:
+            error = describe_error(frame)
+            explanations = {
+                "AUTH_REQUIRED": "o servidor exige autenticação antes do handshake",
+                "AUTH_INVALID": "o servidor rejeitou o ID Token ou o nonce",
+                "FORBIDDEN": "a conta Google autenticada não tem permissão para entrar",
+            }
+            explanation = explanations.get(error, "o servidor recusou a autenticação")
+            raise HandshakeError(f"{error}: {explanation}")
+        if frame.msg_type != MsgType.AUTH_OK:
+            raise HandshakeError(f"esperado AUTH_OK, recebido {frame.msg_type.name}")
+        try:
+            result = AuthOk.parse(frame.body)
+        except MessageError as exc:
+            raise HandshakeError(f"AUTH_OK malformado: {exc}") from None
+        self.auth = {"id_token": id_token, "email": result.email, "google_sub": result.sub}
 
     # --- Mensagens depois do handshake ---
 
@@ -314,10 +356,24 @@ async def chat(client: ChatClient, reader: asyncio.StreamReader, writer: asyncio
 
 
 async def run(config: ClientConfig, name: str, client_id: uuid.UUID) -> None:
+    if not config.google_client_id or not config.google_client_secret:
+        raise SystemExit(
+            "configure GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET no arquivo .env "
+            "(use as credenciais OAuth do tipo Desktop app)"
+        )
+
     try:
         pinned = crypto.load_certificate(config.pinned_cert_path)
     except crypto.CryptoError as e:
         raise SystemExit(str(e)) from None
+
+    try:
+        login_result = await asyncio.to_thread(
+            oauth.login, config.google_client_id, config.google_client_secret
+        )
+    except oauth.OAuthError as exc:
+        raise SystemExit(f"falha no login Google: {exc}") from None
+
     client = ChatClient(pinned, name, client_id.bytes)
 
     try:
@@ -343,6 +399,17 @@ async def run(config: ClientConfig, name: str, client_id: uuid.UUID) -> None:
         name, client_id, config.host, config.port, tls.describe(writer), config.server_hostname,
     )
     try:
+        try:
+            await client.authenticate(
+                reader,
+                writer,
+                login_result.id_token,
+                login_result.nonce,
+                timeout=config.handshake_timeout,
+            )
+        except HandshakeError as e:
+            raise SystemExit(f"falha na autenticação Google: {e}") from None
+        log.info("autenticado como %s", client.auth["email"])
         try:
             await client.handshake(reader, writer, timeout=config.handshake_timeout)
         except crypto.AuthenticationError as e:
