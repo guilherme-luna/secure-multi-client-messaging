@@ -35,15 +35,6 @@ def test_env_overrides(monkeypatch):
     assert config.log_level == "DEBUG"
 
 
-def test_google_credentials_are_available_only_where_needed(monkeypatch):
-    monkeypatch.setenv("GOOGLE_CLIENT_ID", "desktop-client-id")
-    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "desktop-client-secret")
-    assert load_client_config().google_client_id == "desktop-client-id"
-    assert load_client_config().google_client_secret == "desktop-client-secret"
-    assert load_server_config().google_client_id == "desktop-client-id"
-    assert not hasattr(load_server_config(), "google_client_secret")
-
-
 def test_bind_host_and_client_host_are_independent(monkeypatch):
     monkeypatch.setenv("SERVER_BIND_HOST", "0.0.0.0")
     monkeypatch.setenv("SERVER_HOST", "192.168.0.10")

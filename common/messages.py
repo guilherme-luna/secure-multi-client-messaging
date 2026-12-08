@@ -19,7 +19,6 @@ serve para o outro.
 
 import struct
 from dataclasses import dataclass
-from dataclasses import field as dataclass_field
 from enum import IntEnum
 
 from common.protocol import (
@@ -46,74 +45,6 @@ class MessageError(ValueError):
 
 class InvalidNameError(MessageError):
     pass
-
-
-@dataclass(frozen=True)
-class Auth:
-    """Credenciais OIDC do cliente; o token não deve aparecer em logs."""
-
-    nonce: str = dataclass_field(repr=False)
-    id_token: str = dataclass_field(repr=False)
-
-    def encode(self) -> bytes:
-        try:
-            nonce = self.nonce.encode("ascii")
-            token = self.id_token.encode("ascii")
-        except UnicodeEncodeError:
-            raise MessageError("AUTH deve conter apenas campos ASCII") from None
-        if not 1 <= len(nonce) <= 255:
-            raise MessageError("nonce de AUTH deve ter entre 1 e 255 bytes")
-        if not token:
-            raise MessageError("ID Token de AUTH não pode ser vazio")
-        return bytes([len(nonce)]) + nonce + token
-
-    @classmethod
-    def parse(cls, body: bytes) -> "Auth":
-        if len(body) < 3:
-            raise MessageError("AUTH curto demais")
-        nonce_len = body[0]
-        token_start = 1 + nonce_len
-        if nonce_len == 0 or token_start >= len(body):
-            raise MessageError("AUTH com tamanho inválido")
-        try:
-            nonce = body[1:token_start].decode("ascii")
-            token = body[token_start:].decode("ascii")
-        except UnicodeDecodeError:
-            raise MessageError("AUTH deve conter apenas campos ASCII") from None
-        return cls(nonce, token)
-
-
-@dataclass(frozen=True)
-class AuthOk:
-    """Identidade confirmada pelo servidor após validar o ID Token."""
-
-    sub: str
-    email: str
-
-    def encode(self) -> bytes:
-        try:
-            sub = self.sub.encode("ascii")
-            email = self.email.encode("utf-8")
-        except UnicodeEncodeError:
-            raise MessageError("sub de AUTH_OK deve ser ASCII") from None
-        if not 1 <= len(sub) <= 255 or not email:
-            raise MessageError("AUTH_OK exige sub e email não vazios; sub deve ter até 255 bytes")
-        return bytes([len(sub)]) + sub + email
-
-    @classmethod
-    def parse(cls, body: bytes) -> "AuthOk":
-        if len(body) < 3:
-            raise MessageError("AUTH_OK curto demais")
-        sub_len = body[0]
-        email_start = 1 + sub_len
-        if sub_len == 0 or email_start >= len(body):
-            raise MessageError("AUTH_OK com tamanho inválido")
-        try:
-            sub = body[1:email_start].decode("ascii")
-            email = body[email_start:].decode("utf-8")
-        except UnicodeDecodeError:
-            raise MessageError("AUTH_OK contém texto com codificação inválida") from None
-        return cls(sub, email)
 
 
 class Role(IntEnum):

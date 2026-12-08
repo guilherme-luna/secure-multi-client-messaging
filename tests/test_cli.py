@@ -155,11 +155,6 @@ async def test_receives_while_waiting_for_keyboard(identity, monkeypatch, capsys
 async def test_run_closes_and_cancels_other_task(ending, identity, monkeypatch):
     writer = Mock(wait_closed=AsyncMock(), get_extra_info=Mock(return_value=None))
     monkeypatch.setattr(cli.crypto, "load_certificate", Mock(return_value=identity[1]))
-    monkeypatch.setattr(cli.oauth, "login", Mock(return_value=cli.oauth.LoginResult("token-falso", "nonce-falso")))
-    async def authenticate(client, *_args, **_kwargs):
-        client.auth = {"id_token": "jwt-falso", "email": "alice@example.com", "google_sub": "sub-alice"}
-
-    monkeypatch.setattr(cli.ChatClient, "authenticate", authenticate)
     monkeypatch.setattr(cli.ChatClient, "handshake", AsyncMock())
     monkeypatch.setattr(cli.asyncio, "open_connection", AsyncMock(return_value=(Mock(), writer)))
     started = asyncio.Event()
@@ -192,10 +187,7 @@ async def test_run_closes_and_cancels_other_task(ending, identity, monkeypatch):
 
     monkeypatch.setattr(cli, "read_commands", commands)
     monkeypatch.setattr(cli, "receive_messages", receive)
-    config = ClientConfig(
-        "127.0.0.1", 9000, Path("unused.crt"), "INFO",
-        google_client_id="client-id", google_client_secret="client-secret",
-    )
+    config = ClientConfig("127.0.0.1", 9000, Path("unused.crt"), "INFO")
     task = asyncio.create_task(cli.run(config, "alice", uuid.uuid4()))
     if ending == "cancel":
         await asyncio.wait_for(started.wait(), 2)

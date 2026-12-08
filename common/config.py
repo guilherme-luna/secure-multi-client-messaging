@@ -5,7 +5,7 @@ Variáveis definidas mas vazias (ex.: SERVER_PORT=) usam o valor padrão.
 """
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 

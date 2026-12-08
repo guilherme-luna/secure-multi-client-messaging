@@ -1,4 +1,4 @@
-> **EN:** Multi-client chat with Google OIDC authentication, TLS 1.3 transport security, and end-to-end encryption in Python. The relay cannot decrypt client messages. X25519, AES-128-GCM, and RSA-PSS. Docker and CI included.
+> **EN:** Multi-client chat with end-to-end encryption in Python. The server is a relay only: it authenticates the handshake and forwards public keys, so an honest server cannot decrypt messages. X25519 key exchange, AES-128-GCM, RSA-PSS signatures. Docker and CI included.
 
 <div align="center">
 
@@ -14,7 +14,7 @@ Chat multi-cliente com **criptografia ponta-a-ponta (E2E)** em Python. O servido
 
 </div>
 
-> Trabalho Prático 4 da disciplina de Segurança - UFC (Prof. Michel Sales), estendendo o sistema E2E do TP3.
+> Trabalho Prático 2 da disciplina de Segurança - UFC (Prof.Michel Sales).
 
 <details>
 <summary><b>📑 Sumário</b></summary>
@@ -47,8 +47,6 @@ Chat multi-cliente com **criptografia ponta-a-ponta (E2E)** em Python. O servido
 | 🔒 Confidencialidade | AES-128-GCM (AEAD) |
 | ✅ Integridade | Tag de autenticação do GCM (16 bytes) |
 | 🪪 Autenticidade do servidor | Certificado RSA autoassinado e pinado + assinatura RSA-PSS/SHA-256 |
-| 🚚 Transporte | TLS 1.3 com validação do certificado e hostname do servidor |
-| 👤 Identidade | Google OIDC; o servidor valida o ID Token antes do `HELLO` |
 | ⏳ Sigilo perfeito (*forward secrecy*) | Chaves efêmeras X25519 (ECDHE) |
 | 🔁 Anti-replay | `seq_no` monotônico por direção |
 | 🙈 Servidor cego | Chaves E2E derivadas apenas nos clientes (HKDF-SHA256) |
@@ -144,7 +142,7 @@ Todo frame em TCP começa com o tamanho (4 bytes, big-endian, contando tipo + co
 | `AUTH` | `0x05` | cliente → servidor | tamanho do ID Token (2) + ID Token Google (JWT ASCII) |
 | `AUTH_RESP` | `0x06` | servidor → cliente | corpo vazio (autenticação aceita; rejeição vira `ERROR`) |
 | `E2E` | `0x10` | cliente → cliente (relay) | frame E2E abaixo |
-| `ERROR` | `0x7F` | servidor → cliente | código de erro (1 B), incluindo `AUTH_REQUIRED`, `AUTH_INVALID` e `FORBIDDEN` |
+| `ERROR` | `0x7F` | servidor → cliente | código de erro (1 B) |
 
 > [!IMPORTANT]
 > Tipo desconhecido ou tamanho inválido é tratado como erro de framing: a conexão é encerrada.
@@ -261,63 +259,6 @@ cp .env.example .env
 
 > [!NOTE]
 > Os argumentos `--host` e `--port` têm prioridade sobre as variáveis. Variáveis vazias usam o padrão, e caminhos relativos partem da raiz do projeto. Os comandos `python -m ...` devem ser rodados na raiz do projeto. As constantes do protocolo (tamanhos de salt, nonce, tag e plaintext máximo) ficam em `common/protocol.py` e não são configuráveis, porque cliente e servidor precisam concordar nelas.
-
-## Login com Google (OIDC)
-
-O cliente usa OAuth 2.0 Authorization Code com PKCE para obter um ID Token. O login ocorre no navegador **antes da conexão TLS**: assim, o prazo de `HANDSHAKE_TIMEOUT` do servidor começa somente depois que o usuário concluiu a etapa interativa.
-
-### Preparar credenciais
-
-1. No Google Cloud Console, crie um projeto e configure a tela de consentimento OAuth em modo **Testing**.
-2. Inclua os e-mails dos integrantes como test users.
-3. Crie uma credencial OAuth do tipo **Desktop app** e copie o Client ID e o Client Secret.
-4. Preencha `GOOGLE_CLIENT_ID` e `GOOGLE_CLIENT_SECRET` no `.env` local. O Client ID também deve estar configurado no servidor; o segredo é usado somente pelo cliente e nunca deve ser enviado ao Git.
-
-O nome `client_id` tem dois significados no sistema. `GOOGLE_CLIENT_ID` identifica a aplicação OAuth registrada no Google. Já o `client_id` do protocolo é um UUIDv4 que identifica a sessão de um cliente TP3; não substitui nem contém o ID Google.
-
-### Fluxo de autenticação
-
-```mermaid
-sequenceDiagram
-    participant C as Cliente
-    participant B as Navegador
-    participant G as Google
-    participant S as Servidor
-    C->>C: Gera verifier, challenge, state e nonce
-    C->>B: Abre autorização com openid email profile
-    B->>G: Login e consentimento
-    G-->>B: Redireciona code e state para callback loopback
-    B->>C: GET 127.0.0.1:<porta>/?code&state
-    C->>G: Troca code + code_verifier por ID Token
-    C->>S: Conexão TLS 1.3
-    C->>S: AUTH(nonce, id_token)
-    S->>G: Valida assinatura, claims e políticas
-    alt usuário aprovado
-        S-->>C: AUTH_OK(sub, email)
-        C->>S: HELLO(client_id UUIDv4, pk_C, nome)
-        S-->>C: HELLO_RESP
-        Note over C,S: PEER_JOIN e mensagens E2E continuam como no TP3
-    else token inválido ou usuário bloqueado
-        S-->>C: ERROR(AUTH_INVALID ou FORBIDDEN)
-    end
-```
-
-O cliente abre um callback HTTP temporário em `127.0.0.1` numa porta escolhida pelo sistema. Ele confere `state` antes de aceitar o código e encerra o callback após uma requisição. Se o navegador não abrir automaticamente, a URL de autorização é exibida no terminal.
-
-- **PKCE** liga o código recebido ao cliente que iniciou o login. O `code_verifier` fica local e é enviado apenas na troca do código.
-- **`state`** permite ao callback rejeitar uma resposta OAuth que não pertence à solicitação iniciada pelo cliente.
-- **`nonce`** é enviado junto do ID Token ao servidor, que confere se o token foi emitido para esta autenticação.
-
-O cliente não decodifica nem valida claims do JWT. Ele só usa o token para autenticar-se perante o servidor; o e-mail mostrado em `autenticado como ...` vem do `AUTH_OK` validado pelo servidor. O token, o código, o `code_verifier` e o Client Secret não devem ser impressos nem registrados em logs.
-
-### Roteiro da demonstração
-
-1. Concluir o login Google no navegador.
-2. Mostrar nos logs a conexão TLS 1.3 negociada.
-3. Mostrar `autenticado como <email>` após `AUTH_OK`.
-4. Trocar mensagens entre clientes e demonstrar que são E2E.
-5. Explicar que o servidor só encaminha o ciphertext e não tem as chaves E2E.
-6. Repetir sem token ou com token alterado e mostrar a rejeição pelo servidor.
 
 ---
 
