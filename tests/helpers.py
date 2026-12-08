@@ -3,10 +3,13 @@
 import asyncio
 import contextlib
 import datetime
+import json
+import time
 import uuid
 from pathlib import Path
 from typing import Callable, Optional
 
+import jwt
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -15,8 +18,38 @@ from cryptography.x509.oid import NameOID
 from client.client import ChatClient
 from common.config import ServerConfig
 from common.framing import Frame, encode_frame, read_frame
+from common.oidc import _jwks_cache
 from server.server import RelayServer
 from tools.mitm_proxy import MitmProxy
+
+# Identidade OIDC de teste: chave RSA própria, JWKS pré-semeada (nunca bate na rede).
+OIDC_JWKS_URL = "https://oidc-test.invalid/jwks"
+OIDC_AUDIENCE = "test-google-client-id"
+_OIDC_KID = "test-kid"
+_OIDC_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+def _seed_oidc_jwks() -> None:
+    jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(_OIDC_KEY.public_key()))
+    jwk.update(kid=_OIDC_KID, use="sig", alg="RS256")
+    _jwks_cache.seed(OIDC_JWKS_URL, {"keys": [jwk]})
+
+
+_seed_oidc_jwks()
+
+
+def make_id_token(
+    *, sub: str = "test-sub", email: str = "alice@example.com", email_verified: bool = True,
+    name: str = "Alice", audience: str = OIDC_AUDIENCE, issuer: str = "https://accounts.google.com",
+    exp_delta: int = 3600, key=None, kid: str = _OIDC_KID,
+) -> str:
+    """ID Token Google de teste, assinado com a chave de teste (nunca a real)."""
+    now = int(time.time())
+    claims = {
+        "iss": issuer, "aud": audience, "sub": sub, "email": email,
+        "email_verified": email_verified, "name": name, "iat": now, "exp": now + exp_delta,
+    }
+    return jwt.encode(claims, key or _OIDC_KEY, algorithm="RS256", headers={"kid": kid})
 
 
 def make_identity():
@@ -36,11 +69,13 @@ def make_identity():
     return key, cert
 
 
-def make_config(max_clients: int = 64, handshake_timeout: int = 10) -> ServerConfig:
+def make_config(max_clients: int = 64, handshake_timeout: int = 10, **oidc) -> ServerConfig:
     return ServerConfig(
         bind_host="127.0.0.1", port=0, max_clients=max_clients, handshake_timeout=handshake_timeout,
         key_path=Path("unused.key"), cert_path=Path("unused.crt"), log_level="INFO",
         tls_cert_path=Path("unused.pem"), tls_key_path=Path("unused.pem"),
+        auth_timeout=10, google_client_id=OIDC_AUDIENCE, oidc_jwks_url=OIDC_JWKS_URL,
+        **oidc,
     )
 
 
@@ -100,8 +135,18 @@ class Connected:
             await self.writer.wait_closed()
 
 
-async def connect(port: int, cert: x509.Certificate, name: str, client_id: Optional[bytes] = None) -> Connected:
-    client = ChatClient(cert, name, client_id or uuid.uuid4().bytes)
+async def _fixed_token(token: str) -> str:
+    return token
+
+
+async def connect(
+    port: int, cert: x509.Certificate, name: str, client_id: Optional[bytes] = None,
+    id_token: Optional[str] = None,
+) -> Connected:
+    token = id_token if id_token is not None else make_id_token()
+    client = ChatClient(
+        cert, name, client_id or uuid.uuid4().bytes, id_token_provider=lambda: _fixed_token(token),
+    )
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     try:
         await client.handshake(reader, writer)

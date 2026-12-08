@@ -38,7 +38,10 @@ class NonReadingWriter:
 
 
 def session(name, queued=0):
-    return Session(uuid.uuid4().bytes, name, b"\x09" * 32, crypto.random_salt(), NonReadingWriter(queued))
+    return Session(
+        uuid.uuid4().bytes, name, b"\x09" * 32, crypto.random_salt(), NonReadingWriter(queued),
+        google_sub=f"sub-{name}", email=f"{name}@example.com",
+    )
 
 
 def relay_pair(identity):

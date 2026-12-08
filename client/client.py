@@ -13,15 +13,17 @@ import asyncio
 import builtins
 import logging
 import os
+import secrets
 import ssl
 import sys
 import threading
 import uuid
+import webbrowser
 from dataclasses import dataclass, field, replace
 from functools import partial
 from queue import Empty, Queue
 from threading import Event, Thread
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 from cryptography import x509
 
@@ -30,7 +32,8 @@ from common import crypto, tls
 from common.config import ClientConfig, ConfigError, load_client_config
 from common.framing import Frame, FrameError, encode_frame, read_frame
 from common.log import fingerprint, force_utf8_output, setup_logging
-from common.messages import Auth, AuthOk, Hello, HelloResp, MessageError, PeerJoin, PeerLeave, Role
+from common.messages import Auth, AuthResp, Hello, HelloResp, MessageError, PeerJoin, PeerLeave, Role
+from common.oidc import OidcError, build_authorization_url, exchange_code_for_tokens, generate_pkce, run_redirect_server
 from common.protocol import MAX_NAME_LEN, MAX_PLAINTEXT_LEN, E2EFrame, E2EFrameError, ErrorCode, MsgType, is_valid_name
 
 log = logging.getLogger("client")
@@ -85,10 +88,19 @@ def describe_error(frame: Frame) -> str:
 
 
 class ChatClient:
-    def __init__(self, pinned_cert: x509.Certificate, name: str, client_id: bytes):
+    def __init__(
+        self, pinned_cert: x509.Certificate, name: str, client_id: bytes, *,
+        google_client_id: str = "", google_client_secret: str = "", oauth_redirect_port: int = 8765,
+        id_token_provider: Optional[Callable[[], Awaitable[str]]] = None,
+    ):
         self.pinned_cert = pinned_cert
         self.name = name
         self.client_id = client_id
+        self._google_client_id = google_client_id
+        self._google_client_secret = google_client_secret
+        self._oauth_redirect_port = oauth_redirect_port
+        # Seam de teste: substitui o login real pelo navegador por um ID Token fixo
+        self._id_token_provider = id_token_provider or self._oauth_login
         # Par efêmero: existe só em memória e só nesta conexão (forward secrecy)
         self._sk, self.pk = crypto.generate_x25519_keypair()
         self.session_salt: Optional[bytes] = None
@@ -97,10 +109,57 @@ class ChatClient:
         self.peers: dict[bytes, Peer] = {}
         self._last_control_seq = 0
 
+    async def _oauth_login(self) -> str:
+        """Abre o navegador para o login Google (Authorization Code + PKCE, TP4) e
+        devolve o ID Token. Levanta HandshakeError se o login falhar."""
+        pkce = generate_pkce()
+        state = secrets.token_urlsafe(16)
+        nonce = secrets.token_urlsafe(16)
+        redirect_uri = f"http://127.0.0.1:{self._oauth_redirect_port}/callback"
+        url = build_authorization_url(
+            client_id=self._google_client_id, redirect_uri=redirect_uri, pkce=pkce, state=state, nonce=nonce,
+        )
+        log.info("abrindo o navegador para login Google...")
+        webbrowser.open(url)
+        try:
+            code = await asyncio.to_thread(
+                run_redirect_server, port=self._oauth_redirect_port, expected_state=state, timeout=120.0,
+            )
+            tokens = await asyncio.to_thread(
+                exchange_code_for_tokens,
+                client_id=self._google_client_id, client_secret=self._google_client_secret,
+                redirect_uri=redirect_uri, code=code, verifier=pkce.verifier,
+            )
+        except OidcError as e:
+            raise HandshakeError(f"login Google falhou: {e}") from None
+        return tokens["id_token"]
+
     async def handshake(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, timeout: float = 10,
     ) -> None:
-        """Envia HELLO e autentica o servidor pelo HELLO_RESP. Levanta HandshakeError ou CryptoError."""
+        """Faz login Google (AUTH) e então o handshake TP3 (HELLO/HELLO_RESP). Levanta
+        HandshakeError ou CryptoError."""
+        id_token = await self._id_token_provider()
+        writer.write(encode_frame(MsgType.AUTH, Auth(id_token).encode()))
+        await writer.drain()
+        try:
+            frame = await asyncio.wait_for(read_frame(reader), timeout)
+        except asyncio.TimeoutError:
+            raise HandshakeError("o servidor não respondeu ao AUTH") from None
+        except FrameError as e:
+            raise HandshakeError(f"resposta inválida do servidor: {e}") from None
+        if frame is None:
+            raise HandshakeError("o servidor encerrou a conexão")
+        if frame.msg_type == MsgType.ERROR:
+            raise HandshakeError(f"autenticação rejeitada pelo servidor: {describe_error(frame)}")
+        if frame.msg_type != MsgType.AUTH_RESP:
+            raise HandshakeError(f"esperado AUTH_RESP, recebido {frame.msg_type.name}")
+        try:
+            AuthResp.parse(frame.body)
+        except MessageError as e:
+            raise HandshakeError(f"AUTH_RESP malformado: {e}") from None
+        log.info("autenticado no Google")
+
         writer.write(encode_frame(MsgType.HELLO, Hello(self.client_id, self.pk, self.name).encode()))
         await writer.drain()
 
@@ -366,15 +425,12 @@ async def run(config: ClientConfig, name: str, client_id: uuid.UUID) -> None:
         pinned = crypto.load_certificate(config.pinned_cert_path)
     except crypto.CryptoError as e:
         raise SystemExit(str(e)) from None
-
-    try:
-        login_result = await asyncio.to_thread(
-            oauth.login, config.google_client_id, config.google_client_secret
-        )
-    except oauth.OAuthError as exc:
-        raise SystemExit(f"falha no login Google: {exc}") from None
-
-    client = ChatClient(pinned, name, client_id.bytes)
+    client = ChatClient(
+        pinned, name, client_id.bytes,
+        google_client_id=config.google_client_id,
+        google_client_secret=config.google_client_secret,
+        oauth_redirect_port=config.oauth_redirect_port,
+    )
 
     try:
         ssl_context = tls.client_context(config.tls_ca_file)
@@ -487,6 +543,12 @@ def main() -> None:
     except ConfigError as e:
         raise SystemExit(f"erro de configuração: {e}") from None
     setup_logging(config.log_level)
+
+    if not config.google_client_id or not config.google_client_secret:
+        raise SystemExit(
+            "GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET não configurados; crie credenciais OAuth "
+            "no Google Cloud Console (ver README) e defina-os no .env"
+        )
 
     if not config.pinned_cert_path.is_file():
         raise SystemExit(

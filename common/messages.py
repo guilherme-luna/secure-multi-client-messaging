@@ -34,8 +34,10 @@ from common.protocol import (
 
 _CERT_LEN = struct.Struct(">H")
 _SEQ = struct.Struct(">Q")
+_TOKEN_LEN = struct.Struct(">H")
 
 HELLO_MAX_LEN = CLIENT_ID_LEN + X25519_PUBKEY_LEN + MAX_NAME_LEN
+AUTH_MAX_LEN = 8192  # ID Token RS256 do Google; cabe em MAX_FRAME_LEN (16 KiB) com folga
 
 
 class MessageError(ValueError):
@@ -134,6 +136,45 @@ def _decode_name(raw: bytes) -> str:
 def _require_min(body: bytes, minimum: int, what: str) -> None:
     if len(body) < minimum:
         raise MessageError(f"{what} curto demais: {len(body)} bytes")
+
+
+@dataclass(frozen=True)
+class Auth:
+    """ID Token do Google (TP4), enviado antes do HELLO. Corpo: tamanho (2B) || JWT ASCII."""
+
+    id_token: str
+
+    def encode(self) -> bytes:
+        token = self.id_token.encode("ascii")
+        return _TOKEN_LEN.pack(len(token)) + token
+
+    @classmethod
+    def parse(cls, body: bytes) -> "Auth":
+        _require_min(body, _TOKEN_LEN.size, "AUTH")
+        (token_len,) = _TOKEN_LEN.unpack_from(body)
+        if token_len == 0 or token_len > AUTH_MAX_LEN or _TOKEN_LEN.size + token_len != len(body):
+            raise MessageError("AUTH com tamanho inválido")
+        try:
+            token = body[_TOKEN_LEN.size:].decode("ascii")
+        except UnicodeDecodeError:
+            raise MessageError("AUTH: id_token não é ASCII") from None
+        return cls(token)
+
+
+@dataclass(frozen=True)
+class AuthResp:
+    """Confirma a autenticação OIDC (TP4): corpo vazio. Rejeição vira ERROR(AUTH_REJECTED),
+    não um AuthResp negativo — não carrega claim nenhuma, só libera o handshake TP3,
+    que já é assinado por conta própria."""
+
+    def encode(self) -> bytes:
+        return b""
+
+    @classmethod
+    def parse(cls, body: bytes) -> "AuthResp":
+        if body:
+            raise MessageError("AUTH_RESP não deveria ter corpo")
+        return cls()
 
 
 @dataclass(frozen=True)
