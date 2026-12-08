@@ -6,13 +6,13 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from helpers import connect, frame_bytes, running_server, tampering_proxy
+from helpers import connect, frame_bytes, make_id_token, running_server, tampering_proxy
 
 from client.client import ChatClient, HandshakeError
 from common import crypto
 from common.config import ClientConfig
-from common.framing import Frame, encode_error, encode_frame
-from common.messages import HELLO_MAX_LEN, Hello, HelloResp
+from common.framing import Frame, encode_error, encode_frame, read_frame
+from common.messages import HELLO_MAX_LEN, Auth, AuthResp, Hello, HelloResp
 from common.protocol import ErrorCode, MsgType
 
 
@@ -20,9 +20,22 @@ def hello_frame(name="alice", client_id=None, pk=b"\x09" * 32) -> bytes:
     return encode_frame(MsgType.HELLO, Hello(client_id or uuid.uuid4().bytes, pk, name).encode())
 
 
-async def send_raw(port: int, data: bytes) -> bytes:
-    """Envia bytes crus e devolve tudo que o servidor mandar até fechar a conexão."""
+def auth_frame(token: str = None) -> bytes:
+    return encode_frame(MsgType.AUTH, Auth(token or make_id_token()).encode())
+
+
+async def authenticate(reader: asyncio.StreamReader, writer) -> None:
+    """Completa o AUTH real (TP4) numa conexão crua, para então exercitar o HELLO."""
+    writer.write(auth_frame())
+    await writer.drain()
+    await read_frame(reader)  # consome o AUTH_RESP
+
+
+async def send_raw(port: int, data: bytes, *, authenticated: bool = True) -> bytes:
+    """Envia bytes crus (depois do AUTH, por padrão) e devolve o que o servidor mandar."""
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    if authenticated:
+        await authenticate(reader, writer)
     writer.write(data)
     writer.write_eof()
     await writer.drain()
@@ -109,11 +122,18 @@ async def test_rejects_tampered_hello_resp(identity, field):
                 await connect(proxy_port, identity[1], "alice")
 
 
+async def _fixed_token(token: str) -> str:
+    return token
+
+
 async def test_rejects_signature_made_for_another_client(identity):
     """Um MITM repassa ao cliente um HELLO_RESP legítimo emitido para OUTRA chave efêmera."""
     async with running_server(identity) as (_, port):
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
-        client = ChatClient(identity[1], "alice", uuid.uuid4().bytes)
+        await authenticate(reader, writer)
+        client = ChatClient(
+            identity[1], "alice", uuid.uuid4().bytes, id_token_provider=lambda: _fixed_token("unused"),
+        )
         # O MITM troca a chave pública do HELLO pela dele; a resposta assina a chave do MITM
         _, mitm_pk = crypto.generate_x25519_keypair()
         writer.write(hello_frame("alice", client.client_id, mitm_pk))
@@ -121,7 +141,9 @@ async def test_rejects_signature_made_for_another_client(identity):
         stolen = await reader.read(4096)
 
         fake_reader = asyncio.StreamReader()
-        fake_reader.feed_data(stolen)
+        # O AUTH do próprio client.handshake() vai para o _NullWriter (descartado); só
+        # precisamos pré-carregar o AUTH_RESP esperado antes do HELLO_RESP roubado.
+        fake_reader.feed_data(encode_frame(MsgType.AUTH_RESP, AuthResp().encode()) + stolen)
         fake_writer = _NullWriter()
         with pytest.raises(crypto.AuthenticationError):
             await client.handshake(fake_reader, fake_writer)
@@ -137,8 +159,10 @@ class _NullWriter:
 
 
 async def test_client_uses_handshake_deadline(identity):
-    client = ChatClient(identity[1], "alice", uuid.uuid4().bytes)
-    # Nenhuma resposta nem EOF: só o timeout pode encerrar essa leitura.
+    client = ChatClient(
+        identity[1], "alice", uuid.uuid4().bytes, id_token_provider=lambda: _fixed_token("unused"),
+    )
+    # Nenhuma resposta nem EOF: só o timeout pode encerrar essa leitura (agora na espera do AUTH_RESP).
     reader = asyncio.StreamReader()
     with pytest.raises(HandshakeError, match="não respondeu"):
         await asyncio.wait_for(client.handshake(reader, _NullWriter(), timeout=0.01), timeout=1)
@@ -205,6 +229,7 @@ async def test_frame_larger_than_hello_refused_before_reading_body(identity):
     """Antes do handshake só cabe um HELLO: um tamanho maior é recusado sem esperar o corpo."""
     async with running_server(identity) as (relay, port):
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        await authenticate(reader, writer)
         writer.write(struct.pack(">I", 2 + HELLO_MAX_LEN))  # sem EOF e sem corpo
         received = await asyncio.wait_for(reader.read(), timeout=2)
         assert received == encode_error(ErrorCode.BAD_FRAME)
@@ -215,6 +240,7 @@ async def test_frame_larger_than_hello_refused_before_reading_body(identity):
 async def test_handshake_timeout(identity):
     async with running_server(identity, handshake_timeout=1) as (relay, port):
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        await authenticate(reader, writer)
         writer.write(hello_frame()[:10])  # meio frame e silêncio
         received = await asyncio.wait_for(reader.read(), timeout=3)
         assert received == encode_error(ErrorCode.HANDSHAKE_TIMEOUT)
@@ -222,10 +248,21 @@ async def test_handshake_timeout(identity):
         writer.close()
 
 
-async def test_silent_disconnect_before_hello_is_not_an_error(identity):
+async def test_silent_disconnect_before_auth_is_not_an_error(identity):
     async with running_server(identity) as (relay, port):
-        assert await send_raw(port, b"") == b""
+        assert await send_raw(port, b"", authenticated=False) == b""
         assert relay.sessions == {}
+
+
+async def test_silent_disconnect_after_auth_before_hello_is_not_an_error(identity):
+    async with running_server(identity) as (relay, port):
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        await authenticate(reader, writer)
+        writer.write_eof()
+        await writer.drain()
+        assert await asyncio.wait_for(reader.read(), timeout=2) == b""
+        assert relay.sessions == {}
+        writer.close()
 
 
 # --- Política de logs ---

@@ -21,7 +21,10 @@ from common.config import ConfigError, ServerConfig, load_server_config
 from common.framing import FrameError, encode_error, encode_frame, read_frame
 from common.log import fingerprint, force_utf8_output, setup_logging
 from common.messages import (
+    AUTH_MAX_LEN,
     HELLO_MAX_LEN,
+    Auth,
+    AuthResp,
     Hello,
     HelloResp,
     InvalidNameError,
@@ -30,6 +33,7 @@ from common.messages import (
     PeerLeave,
     Role,
 )
+from common.oidc import IdentityClaims, OidcError, validate_id_token
 from common.protocol import MSG_TYPE_LEN, E2EFrame, E2EFrameError, ErrorCode, MsgType
 
 log = logging.getLogger("server")
@@ -62,6 +66,9 @@ class Session:
     # de controle para que não possam ser repetidas em outra conexão.
     salt: bytes
     writer: asyncio.StreamWriter
+    # Identidade Google (TP4), vinda do AUTH anterior ao HELLO
+    google_sub: str
+    email: str
     seq_send: int = 0
 
     @property
@@ -93,9 +100,11 @@ class RelayServer:
         log.info("conexão de %s via %s (%d ativas)", peer, tls.describe(writer), len(self.connections))
         session: Optional[Session] = None
         try:
-            session = await self._handshake(reader, writer, peer)
-            if session is not None:
-                await self._serve_session(reader, session)
+            claims = await self._authenticate(reader, writer)
+            if claims is not None:
+                session = await self._handshake(reader, writer, peer, claims)
+                if session is not None:
+                    await self._serve_session(reader, session)
         except Refused as e:
             log.warning("handshake de %s recusado: %s", peer, e)
             writer.write(encode_error(e.code))
@@ -111,7 +120,51 @@ class RelayServer:
             await _close(writer)
             log.info("desconexão de %s (%d ativas)", peer, len(self.connections))
 
-    async def _handshake(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, peer) -> Optional[Session]:
+    async def _authenticate(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+    ) -> Optional[IdentityClaims]:
+        """Lê e valida o AUTH (ID Token Google) antes de qualquer HELLO (TP4)."""
+        try:
+            # Prazo maior que o do handshake: o usuário precisa fazer login no navegador.
+            frame = await asyncio.wait_for(
+                read_frame(reader, max_len=MSG_TYPE_LEN + AUTH_MAX_LEN), self.config.auth_timeout
+            )
+        except asyncio.TimeoutError:
+            raise Refused(ErrorCode.HANDSHAKE_TIMEOUT, "tempo de autenticação esgotado") from None
+        except FrameError as e:
+            raise Refused(ErrorCode.BAD_FRAME, f"frame inválido na autenticação: {e}") from None
+        if frame is None:
+            return None
+        if frame.msg_type != MsgType.AUTH:
+            raise Refused(ErrorCode.AUTH_REJECTED, "esperava AUTH")
+        try:
+            auth = Auth.parse(frame.body)
+            claims = validate_id_token(
+                auth.id_token, audience=self.config.google_client_id, jwks_url=self.config.oidc_jwks_url,
+            )
+        except (MessageError, OidcError) as e:
+            # O motivo específico só fica no log do servidor; o cliente só recebe AUTH_REJECTED.
+            raise Refused(ErrorCode.AUTH_REJECTED, f"auth rejeitada: {e}") from None
+        self._check_authorization(claims)
+        writer.write(encode_frame(MsgType.AUTH_RESP, AuthResp().encode()))
+        log.info("autenticado %s (%s)", claims.email, claims.google_sub)
+        return claims
+
+    def _check_authorization(self, claims: IdentityClaims) -> None:
+        """Hook mínimo de autorização (enunciado 3.4): bloqueio por usuário, email ou domínio."""
+        if claims.google_sub in self.config.blocked_google_subs:
+            raise Refused(ErrorCode.AUTH_REJECTED, f"usuário bloqueado: {claims.google_sub}")
+        email = claims.email.lower()
+        if self.config.allowed_emails and email not in self.config.allowed_emails:
+            raise Refused(ErrorCode.AUTH_REJECTED, f"email não permitido: {email}")
+        if self.config.allowed_email_domains:
+            domain = email.rsplit("@", 1)[-1]
+            if domain not in self.config.allowed_email_domains:
+                raise Refused(ErrorCode.AUTH_REJECTED, f"domínio não permitido: {domain}")
+
+    async def _handshake(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, peer, claims: IdentityClaims,
+    ) -> Optional[Session]:
         try:
             # Antes do handshake só cabe um HELLO, e o cliente tem tempo limitado para enviá-lo
             frame = await asyncio.wait_for(
@@ -142,7 +195,9 @@ class RelayServer:
         salt = crypto.random_salt()
         material = crypto.handshake_material(self.pk_server, hello.pk_client, hello.client_id, salt)
         signature = crypto.sign_pss(self._key, material)
-        session = Session(hello.client_id, hello.name, hello.pk_client, salt, writer)
+        session = Session(
+            hello.client_id, hello.name, hello.pk_client, salt, writer, claims.google_sub, claims.email,
+        )
         self.sessions[session.client_id] = session
         writer.write(encode_frame(MsgType.HELLO_RESP, HelloResp(self._cert_der, salt, signature).encode()))
         log.info("handshake de %s concluído, chave %s", session.label, fingerprint(session.pk))
@@ -252,6 +307,12 @@ def main() -> None:
     except ConfigError as e:
         raise SystemExit(f"erro de configuração: {e}") from None
     setup_logging(config.log_level)
+
+    if not config.google_client_id:
+        raise SystemExit(
+            "GOOGLE_CLIENT_ID não configurado; crie credenciais OAuth no Google Cloud "
+            "Console (ver README) e defina GOOGLE_CLIENT_ID no .env"
+        )
 
     if not config.key_path.is_file() or not config.cert_path.is_file():
         raise SystemExit("certificado não encontrado, rode: python scripts/gen_cert.py")

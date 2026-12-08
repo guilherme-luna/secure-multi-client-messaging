@@ -10,11 +10,15 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
-from helpers import running_server
+from helpers import make_id_token, running_server
 
 from client.client import ChatClient
 from common import tls
 from common.config import ClientConfig
+
+
+async def _fixed_token(token: str) -> str:
+    return token
 
 
 def _cert(subject, key, issuer, issuer_key, *, ca, san=None):
@@ -80,7 +84,10 @@ async def test_handshake_tp3_runs_inside_tls13(identity, pki, server_ctx):
         reader, writer = await _open(port, tls.client_context(pki / "ca.pem"))
         try:
             assert tls.describe(writer).startswith("TLSv1.3 ")
-            await ChatClient(cert, "alice", uuid.uuid4().bytes).handshake(reader, writer)
+            client = ChatClient(
+                cert, "alice", uuid.uuid4().bytes, id_token_provider=lambda: _fixed_token(make_id_token()),
+            )
+            await client.handshake(reader, writer)
             assert len(relay.sessions) == 1
         finally:
             writer.close()

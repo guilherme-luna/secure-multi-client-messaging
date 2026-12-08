@@ -26,6 +26,7 @@ Chat multi-cliente com **criptografia ponta-a-ponta (E2E)** em Python. O servido
 - [Estrutura do projeto](#-estrutura-do-projeto)
 - [Requisitos](#-requisitos)
 - [Configuração](#-configuração)
+- [Google Cloud Console (OIDC)](#-google-cloud-console-oidc)
 - [Uso](#-uso)
   - [Demonstração de ataques (proxy MITM)](#demonstração-de-ataques-proxy-mitm)
   - [Em máquinas diferentes (mesma rede)](#em-máquinas-diferentes-mesma-rede)
@@ -49,6 +50,8 @@ Chat multi-cliente com **criptografia ponta-a-ponta (E2E)** em Python. O servido
 | ⏳ Sigilo perfeito (*forward secrecy*) | Chaves efêmeras X25519 (ECDHE) |
 | 🔁 Anti-replay | `seq_no` monotônico por direção |
 | 🙈 Servidor cego | Chaves E2E derivadas apenas nos clientes (HKDF-SHA256) |
+| 🔐 Canal de transporte | TLS 1.3 (certificado Let's Encrypt) |
+| 🪪 Identidade real do usuário | OAuth 2.0 / OIDC (Google), Authorization Code + PKCE |
 
 ---
 
@@ -136,6 +139,8 @@ Todo frame em TCP começa com o tamanho (4 bytes, big-endian, contando tipo + co
 | `HELLO_RESP` | `0x02` | servidor → cliente | tamanho do certificado (2) + certificado DER + salt (16) + assinatura |
 | `PEER_JOIN` | `0x03` | servidor → cliente | client_id (16) + pk (32) + salt_AB (16) + seq_send (8) + papel (1) + tamanho do nome (1) + nome + assinatura |
 | `PEER_LEAVE` | `0x04` | servidor → cliente | client_id do peer (16) + seq_send (8) + assinatura |
+| `AUTH` | `0x05` | cliente → servidor | tamanho do ID Token (2) + ID Token Google (JWT ASCII) |
+| `AUTH_RESP` | `0x06` | servidor → cliente | corpo vazio (autenticação aceita; rejeição vira `ERROR`) |
 | `E2E` | `0x10` | cliente → cliente (relay) | frame E2E abaixo |
 | `ERROR` | `0x7F` | servidor → cliente | código de erro (1 B) |
 
@@ -170,6 +175,9 @@ O destinatário rejeita o frame se a tag GCM não confere (adulteração) ou se 
 | 11 | Papel no par | O `PEER_JOIN` leva um byte assinado dizendo se o destinatário é A ou B, aplicando a decisão 3 sem depender da ordem de chegada |
 | 12 | `client_id` repetido | Se o id já está conectado, o servidor recusa o novo `HELLO` (`ID_TAKEN`) em vez de derrubar a sessão existente |
 | 13 | Antes do handshake | Só um `HELLO` é aceito, com tamanho máximo de um `HELLO` e prazo de `HANDSHAKE_TIMEOUT` segundos |
+| 14 | OIDC antes do HELLO (TP4) | `AUTH`/`AUTH_RESP` são tipos próprios, enviados antes do `HELLO`, para não misturar a identidade Google com o `client_id` UUID do protocolo |
+| 15 | `aud` do ID Token | É o `client_id` OAuth registrado no Google Cloud Console — uma coisa **diferente** do `client_id` UUID do protocolo (decisão 9) |
+| 16 | Rejeição de autenticação | Um único código `AUTH_REJECTED`, não um por motivo (token expirado, domínio fora da lista, usuário bloqueado): o motivo fica só no log do servidor, para não vazar política de autorização ao cliente |
 
 ---
 
@@ -182,6 +190,8 @@ O destinatário rejeita o frame se a tag GCM não confere (adulteração) ou se 
 │   ├── protocol.py     # constantes, tipos de mensagem e frame E2E
 │   ├── messages.py     # HELLO, HELLO_RESP, PEER_JOIN, PEER_LEAVE e o material assinado
 │   ├── crypto.py       # X25519, HKDF, AES-GCM, RSA-PSS, certificado pinado
+│   ├── tls.py          # contextos TLS 1.3 cliente/servidor
+│   ├── oidc.py         # OAuth2/OIDC Google: PKCE, troca de token, validação do ID Token (JWKS)
 │   ├── config.py       # configuração por variáveis de ambiente / .env
 │   └── log.py          # logging e fingerprint() de chaves públicas
 ├── server/
@@ -234,10 +244,48 @@ cp .env.example .env
 | `SERVER_KEY_PATH` | `certs/server.key` | servidor | chave privada RSA |
 | `SERVER_CERT_PATH` | `certs/public/server.crt` | servidor | certificado autoassinado |
 | `PINNED_CERT_PATH` | `certs/public/server.crt` | cliente | certificado pinado do servidor |
+| `TLS_CERT_PATH` | `certs/tls/fullchain.pem` | servidor | certificado TLS 1.3 (Let's Encrypt) |
+| `TLS_KEY_PATH` | `certs/tls/privkey.pem` | servidor | chave do certificado TLS |
+| `TLS_SERVER_NAME` | host | cliente | domínio verificado no certificado TLS |
+| `TLS_CA_FILE` | ACs do sistema | cliente | AC extra para confiar (testes/dev) |
+| `AUTH_TIMEOUT` | `120` | servidor | prazo para o `AUTH` (login Google no navegador do usuário) |
+| `GOOGLE_CLIENT_ID` | — (obrigatória) | servidor / cliente | client_id OAuth do Google Cloud Console |
+| `GOOGLE_CLIENT_SECRET` | — (obrigatória) | cliente | secret emitido junto com o client_id (Desktop app) |
+| `OAUTH_REDIRECT_PORT` | `8765` | cliente | porta do listener local (loopback) do redirect OAuth |
+| `ALLOWED_EMAILS` | vazio (sem restrição) | servidor | lista branca de emails exatos, separados por vírgula |
+| `ALLOWED_EMAIL_DOMAINS` | vazio (sem restrição) | servidor | domínios de email permitidos, separados por vírgula |
+| `BLOCKED_GOOGLE_SUBS` | vazio (nenhum) | servidor | `google_sub` bloqueados, separados por vírgula |
 | `LOG_LEVEL` | `INFO` | ambos | `DEBUG`, `INFO`, `WARNING` ou `ERROR` |
 
 > [!NOTE]
 > Os argumentos `--host` e `--port` têm prioridade sobre as variáveis. Variáveis vazias usam o padrão, e caminhos relativos partem da raiz do projeto. Os comandos `python -m ...` devem ser rodados na raiz do projeto. As constantes do protocolo (tamanhos de salt, nonce, tag e plaintext máximo) ficam em `common/protocol.py` e não são configuráveis, porque cliente e servidor precisam concordar nelas.
+
+---
+
+## 🔑 Google Cloud Console (OIDC)
+
+Antes de rodar servidor ou cliente, é preciso criar credenciais OAuth no Google:
+
+1. Crie um projeto em [console.cloud.google.com](https://console.cloud.google.com/).
+2. Configure a **tela de consentimento OAuth** (External está OK para teste), com os
+   escopos `openid`, `email` e `profile`.
+3. Em **Credenciais**, crie um ID de cliente OAuth do tipo **App para computador
+   (Desktop app)** — o fluxo loopback (`http://127.0.0.1:<porta>/callback`) continua
+   suportado pelo Google para esse tipo de credencial.
+4. Copie o `client_id` (e o `client_secret`, emitido junto) para o `.env`:
+   `GOOGLE_CLIENT_ID` nos dois lados, `GOOGLE_CLIENT_SECRET` só no cliente.
+
+> [!NOTE]
+> Para uma credencial Desktop app o `client_secret` não é confidencial de fato (RFC
+> 8252) — ele viaja com o próprio app — mas mesmo assim não deve ir para um repositório
+> público.
+
+> [!NOTE]
+> `openid`/`email`/`profile` são escopos básicos (não sensíveis): com o app em modo
+> "Testando", **qualquer conta Google consegue logar** clicando em "Avançado → Acessar
+> mesmo assim" no aviso de app não verificado — a lista de "Usuários de teste" do Google
+> só é obrigatória para escopos sensíveis/restritos. Para restringir de fato quem o
+> servidor aceita, use `ALLOWED_EMAILS` (lista branca por email exato).
 
 ---
 
@@ -270,6 +318,13 @@ python -m client.client --name bob
 ```
 
 O nome aceita de 1 a 32 caracteres entre letras, números, `_` e `-`. A cada execução o cliente gera um `client_id` novo, mostrado no log; para reconectar com o mesmo id, use `--id <uuid>`.
+
+Antes do handshake, o cliente abre o navegador padrão para o login Google e sobe um
+listener local (`OAUTH_REDIRECT_PORT`, padrão 8765) só para capturar o retorno; ele
+fecha sozinho depois de receber o `code`. Se o login falhar ou for rejeitado pelo
+servidor (domínio fora de `ALLOWED_EMAIL_DOMAINS`, usuário em `BLOCKED_GOOGLE_SUBS`,
+token expirado), a conexão é encerrada com uma mensagem genérica — o motivo específico
+só fica no log do servidor, por decisão de projeto (não vazar política de autorização).
 
 **4. Comandos no cliente:**
 
@@ -409,6 +464,11 @@ python -m pytest -q
 | Ferramenta da demonstração | `tests/test_mitm_proxy.py` | Bitflip, replay e troca de chave feitos pelo próprio proxy da apresentação |
 | Política de logs | `tests/test_logs.py` | Sessão completa com ataques, log em DEBUG, sem chaves, salts, nonces, ciphertext ou texto |
 | Certificado do servidor | `tests/test_gen_cert.py` | `gen_cert.py` gera certificado não-CA, só para assinatura, que completa o handshake |
+| TLS 1.3 | `tests/test_tls.py` | Cadeia/hostname verificados, versão mínima, handshake TP3 dentro do túnel |
+| OIDC (Google) | `tests/test_oidc.py` | Validação do ID Token (assinatura, `aud`, `exp`, `iss`, `nonce`, `email_verified`) com JWKS de teste; `AUTH`/`AUTH_RESP` no handshake; hooks de autorização (domínio, usuário bloqueado) |
+
+`run_redirect_server`/`exchange_code_for_tokens` (o fluxo real de rede com o Google) não
+têm teste automatizado — só manual, com credenciais reais (ver seção acima).
 
 Para rodar só os cenários obrigatórios do enunciado (troca de mensagens, bitflip, replay, framing inválido e reconexão):
 

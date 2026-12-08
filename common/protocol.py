@@ -36,6 +36,8 @@ class MsgType(IntEnum):
     HELLO_RESP = 0x02  # servidor -> cliente: certificado + salt + assinatura
     PEER_JOIN = 0x03   # servidor -> cliente: peer + pk + salt_AB + seq + assinatura
     PEER_LEAVE = 0x04  # servidor -> cliente: peer + seq + assinatura
+    AUTH = 0x05        # cliente -> servidor: ID Token do Google (antes do HELLO, TP4)
+    AUTH_RESP = 0x06   # servidor -> cliente: autenticação aceita (corpo vazio)
     E2E = 0x10         # cliente <-> cliente via relay: frame E2E do enunciado
     ERROR = 0x7F       # servidor -> cliente: código de erro
 
@@ -48,6 +50,7 @@ class ErrorCode(IntEnum):
     INVALID_NAME = 0x05
     UNKNOWN_RECIPIENT = 0x06
     ID_TAKEN = 0x07
+    AUTH_REJECTED = 0x08  # código único p/ qualquer motivo de rejeição OIDC (não vaza política)
 
 
 # Nome exibido do cliente: ASCII simples, sem espaços, para funcionar em "/msg <nome> <texto>"
